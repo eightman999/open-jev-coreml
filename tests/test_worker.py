@@ -60,6 +60,17 @@ def test_decide(engine):
     assert abs(sum(out["q"]["probabilities"].values()) - 1.0) < 0.05
 
 
+def test_decide_batch(engine):
+    q = {"q": {"type": "noul", "instructions": "It rains."}}
+    items = [("state A", q), ("state B", q), ("state C", q)]
+    batch_out = engine.decide_batch(items)
+    assert len(batch_out) == 3
+    assert engine.last_label_calls == 3
+    for (s, q_), got in zip(items, batch_out):
+        assert got == engine.decide(s, q_)
+    assert engine.decide_batch([]) == []
+
+
 def test_dynamic_schema(engine):
     """Arbitrary question names/types are answered without any fixed head."""
     out = engine.decide(

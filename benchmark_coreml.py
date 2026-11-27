@@ -79,31 +79,26 @@ def main():
     model = None
     if any(b.startswith("torch") for b in a.backends):
         t0 = time.perf_counter()
-        model = JevLite(ck["encoder"])
-        model.load_state_dict(ck["state_dict"])
-        model.eval()
+        model = JevLite.from_checkpoint(ck, dropout=0.0).eval()
         report["load"]["torch_cpu"] = time.perf_counter() - t0
         if "torch_mps" in a.backends and torch.backends.mps.is_available():
             t0 = time.perf_counter()
-            mps_model = JevLite(ck["encoder"])
-            mps_model.load_state_dict(ck["state_dict"])
-            mps_model.to("mps").eval()
+            mps_model = JevLite.from_checkpoint(ck, dropout=0.0).to("mps").eval()
             report["load"]["torch_mps"] = time.perf_counter() - t0
         else:
             mps_model = None
 
     engines = {}
     if any(b.startswith("coreml") for b in a.backends):
-        from coreml_backend import CoreMLEngine, _compute_unit
-        import coremltools as ct
+        from coreml_backend import _compute_unit, _load_mlmodel_cached
         for b in a.backends:
             if not b.startswith("coreml"):
                 continue
             cu = b.replace("coreml_", "")
             t0 = time.perf_counter()
-            engines[b] = {s: ct.models.MLModel(
+            engines[b] = {s: _load_mlmodel_cached(
                 os.path.join(a.pkg_dir, f"jevlite-{s}.mlpackage"),
-                compute_units=_compute_unit(cu))
+                _compute_unit(cu))[0]
                 for s in a.seq_lens
                 if os.path.exists(os.path.join(a.pkg_dir,
                                                f"jevlite-{s}.mlpackage"))}

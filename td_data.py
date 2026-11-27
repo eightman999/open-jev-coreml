@@ -5,6 +5,7 @@ in a single sequence; each candidate label gets a marker token whose hidden stat
 becomes that label's logit.
 """
 from __future__ import annotations
+from functools import lru_cache
 import hashlib
 import json
 import random
@@ -90,6 +91,45 @@ def add_markers(tok):
     return n, tok.convert_tokens_to_ids(Q_TOKEN), tok.convert_tokens_to_ids(L_TOKEN)
 
 
+# Inference tail cache: when the same questions schema is evaluated repeatedly
+# (serving / batch judging), caching the tokenized question tail avoids
+# re-tokenizing instructions and label descriptions on every call.
+_TAIL_CACHE_MAX = 256
+_tail_cache: dict[tuple, tuple] = {}
+
+
+def _encode_tail_inference(questions, tok, qid, lid, slots):
+    key = (id(tok), qid, lid, slots,
+           json.dumps(questions, sort_keys=True, ensure_ascii=False))
+    cached = _tail_cache.get(key)
+    if cached is not None:
+        return cached
+    qnames = sorted(questions)[:MAX_Q]
+    slot = [lid] + tok.encode(LEAD_SLOT_TEXT, add_special_tokens=False)
+    tail, label_pos, group, qtypes, labels = [], [], [], [], []
+    for gi, qname in enumerate(qnames):
+        q = questions[qname]
+        qtypes.append(TYPE_ID[q["type"]])
+        tail += [qid] + tok.encode(q["instructions"], add_special_tokens=False)
+        labs = iter_labels(q)
+        labels.append([lab for lab, _ in labs])
+        if slots == "lead":
+            tail += slot
+        for lab, desc in labs:
+            if slots == "pair":
+                tail += slot
+            label_pos.append(len(tail))
+            group.append(gi)
+            tail += [lid] + tok.encode(label_text(lab, desc), add_special_tokens=False)
+        if slots == "pair":
+            tail += slot
+    val = (qnames, tail, label_pos, group, qtypes, labels)
+    if len(_tail_cache) >= _TAIL_CACHE_MAX:
+        _tail_cache.pop(next(iter(_tail_cache)))
+    _tail_cache[key] = val
+    return val
+
+
 def encode(row, tok, max_len, qid, lid, with_gold=True, slots="lead",
            rng=None):
     """-> dict of python lists. Labels are laid out question by question.
@@ -102,32 +142,42 @@ def encode(row, tok, max_len, qid, lid, with_gold=True, slots="lead",
     this is safe augmentation for training only - pass None at inference."""
     if slots not in ("none", "lead", "pair"):
         raise ValueError(f"slots={slots!r} - use 'none', 'lead' or 'pair'")
-    qnames = sorted(row["questions"])[:MAX_Q]
+    if not with_gold and rng is None:
+        qnames, tail, label_pos, group, qtypes, labels = _encode_tail_inference(
+            row["questions"], tok, qid, lid, slots)
+        target = [0.0] * len(label_pos)
+        # Copy mutable lists so callers cannot corrupt the cache
+        qnames = list(qnames)
+        group = list(group)
+        qtypes = list(qtypes)
+        labels = [list(x) for x in labels]
+    else:
+        qnames = sorted(row["questions"])[:MAX_Q]
 
-    slot = [lid] + tok.encode(LEAD_SLOT_TEXT, add_special_tokens=False)
-    tail, label_pos, group, target, qtypes, labels = [], [], [], [], [], []
-    for gi, qname in enumerate(qnames):
-        q = row["questions"][qname]
-        qtypes.append(TYPE_ID[q["type"]])
-        tail += [qid] + tok.encode(q["instructions"], add_special_tokens=False)
-        gold = row.get("gold", {}).get(qname, {}) if with_gold else {}
-        probs = gold.get("probabilities", {})
-        labs = iter_labels(q)
-        if rng is not None and q["type"] != "score":
-            labs = list(labs)
-            rng.shuffle(labs)
-        labels.append([lab for lab, _ in labs])
-        if slots == "lead":
-            tail += slot
-        for lab, desc in labs:
-            if slots == "pair":
+        slot = [lid] + tok.encode(LEAD_SLOT_TEXT, add_special_tokens=False)
+        tail, label_pos, group, target, qtypes, labels = [], [], [], [], [], []
+        for gi, qname in enumerate(qnames):
+            q = row["questions"][qname]
+            qtypes.append(TYPE_ID[q["type"]])
+            tail += [qid] + tok.encode(q["instructions"], add_special_tokens=False)
+            gold = row.get("gold", {}).get(qname, {}) if with_gold else {}
+            probs = gold.get("probabilities", {})
+            labs = iter_labels(q)
+            if rng is not None and q["type"] != "score":
+                labs = list(labs)
+                rng.shuffle(labs)
+            labels.append([lab for lab, _ in labs])
+            if slots == "lead":
                 tail += slot
-            label_pos.append(len(tail))            # index of the <<l>> marker
-            group.append(gi)
-            target.append(float(probs.get(lab, 0.0)))
-            tail += [lid] + tok.encode(label_text(lab, desc), add_special_tokens=False)
-        if slots == "pair":
-            tail += slot          # trailing dummy: uniform right neighbour too
+            for lab, desc in labs:
+                if slots == "pair":
+                    tail += slot
+                label_pos.append(len(tail))            # index of the <<l>> marker
+                group.append(gi)
+                target.append(float(probs.get(lab, 0.0)))
+                tail += [lid] + tok.encode(label_text(lab, desc), add_special_tokens=False)
+            if slots == "pair":
+                tail += slot          # trailing dummy: uniform right neighbour too
 
     # The questions are the part we must never truncate; the state absorbs the cut.
     budget = max_len - len(tail) - 2

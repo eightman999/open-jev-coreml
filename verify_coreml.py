@@ -53,8 +53,7 @@ def main():
 
     ck = require_ckpt(a.ckpt)
     dev = "cpu"          # the reference number must be device-stable
-    model = JevLite(ck["encoder"])
-    model.load_state_dict(ck["state_dict"])
+    model = JevLite.from_checkpoint(ck, dropout=0.0)
     model.to(dev).eval()
 
     engines = {cu: CoreMLEngine(a.pkg_dir, ckpt=a.ckpt, compute_units=cu)

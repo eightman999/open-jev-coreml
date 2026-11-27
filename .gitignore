@@ -6,6 +6,7 @@ artifacts/reference_predictions.json
 *.onnx*
 *.mlpackage/
 *.mlmodelc/
+.compiled_cache/
 *.mlmodel
 .env
 .env.*

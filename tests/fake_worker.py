@@ -88,6 +88,16 @@ def main():
                     time.sleep(600)
                 res = {"result": _decide(req["state"], req["questions"]),
                        "label_calls": 1}
+            elif req["op"] == "decide_batch":
+                results = []
+                for it in req["items"]:
+                    calls += 1
+                    if crash_always or calls == crash_on:
+                        os._exit(2)
+                    if calls == hang_on:
+                        time.sleep(600)
+                    results.append(_decide(it["state"], it["questions"]))
+                res = {"results": results, "label_calls": len(results)}
             elif req["op"] == "quit":
                 return
             else:

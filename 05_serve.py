@@ -34,8 +34,7 @@ def load(ckpt="jevlite.pt", device=None, backend="torch",
         return _engine
     ck = require_ckpt(ckpt)
     dev = device or pick_device()
-    m = JevLite(ck["encoder"])
-    m.load_state_dict(ck["state_dict"])
+    m = JevLite.from_checkpoint(ck, dropout=0.0)
     m.to(dev).eval()
     # A checkpoint trained under one serialization must be served under the
     # same one; checkpoints older than the slots field get the current
@@ -46,7 +45,19 @@ def load(ckpt="jevlite.pt", device=None, backend="torch",
     return _engine
 
 
-@torch.no_grad()
+def _format_probs(enc, probs_1d):
+    out, i = {}, 0
+    for gi, qname in enumerate(enc["qnames"]):
+        labels = enc["labels"][gi]
+        vals = probs_1d[i:i + len(labels)].tolist()
+        i += len(labels)
+        dist = dict(zip(labels, (round(v, 4) for v in vals)))
+        top = max(dist, key=dist.get)
+        out[qname] = {"label": top, "confidence": dist[top], "probabilities": dist}
+    return out
+
+
+@torch.inference_mode()
 def decide(state, questions, calibrated=True):
     """-> {question: {"label": str, "confidence": float, "probabilities": {...}}}"""
     e = _engine
@@ -60,17 +71,29 @@ def decide(state, questions, calibrated=True):
     b = collate([enc], m.tok.pad_token_id)
     b = {k: v.to(e["dev"]) for k, v in b.items()}
     _, probs = m(b, apply_temperature=calibrated)
-    probs = probs[0].cpu()
+    return _format_probs(enc, probs[0].cpu())
 
-    out, i = {}, 0
-    for gi, qname in enumerate(enc["qnames"]):
-        labels = enc["labels"][gi]
-        vals = probs[i:i + len(labels)].tolist()
-        i += len(labels)
-        dist = dict(zip(labels, (round(v, 4) for v in vals)))
-        top = max(dist, key=dist.get)
-        out[qname] = {"label": top, "confidence": dist[top], "probabilities": dist}
-    return out
+
+@torch.inference_mode()
+def decide_batch(items, calibrated=True):
+    """Evaluate a list of (state, questions) pairs in a single batched pass."""
+    if not items:
+        return []
+    e = _engine
+    m = e["model"]
+    if not isinstance(m, JevLite):
+        return m.decide_batch(items, calibrated=calibrated)
+    slots = e.get("slots", "lead")
+    encs = [
+        encode({"id": "live", "state": s, "questions": q, "gold": {}},
+               m.tok, e["max_len"], m.qid, m.lid, with_gold=False, slots=slots)
+        for s, q in items
+    ]
+    b = collate(encs, m.tok.pad_token_id)
+    b = {k: v.to(e["dev"]) for k, v in b.items()}
+    _, probs = m(b, apply_temperature=calibrated)
+    probs = probs.cpu()
+    return [_format_probs(enc, probs[i]) for i, enc in enumerate(encs)]
 
 
 DEMO_STATE = {
@@ -132,11 +155,20 @@ if __name__ == "__main__":
             questions: dict
             calibrated: bool = True
 
+        class BatchReq(BaseModel):
+            items: list[Req]
+            calibrated: bool = True
+
         app = FastAPI(title="JevLite")
 
         @app.post("/decide")
         def _decide(r: Req):
             return decide(r.state, r.questions, r.calibrated)
+
+        @app.post("/decide_batch")
+        def _decide_batch(r: BatchReq):
+            return decide_batch([(it.state, it.questions) for it in r.items],
+                                r.calibrated)
 
         uvicorn.run(app, host="0.0.0.0", port=a.port)
     else:

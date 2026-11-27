@@ -18,6 +18,7 @@ import numpy as np
 import torch
 import coremltools as ct
 
+from ane_model import ANEJevLite, ANEModernBertEncoder, is_modernbert_encoder
 from model import JevLite, require_ckpt
 
 # --- missing coremltools op -------------------------------------------------
@@ -96,10 +97,11 @@ class TokenLogitsWrapper(torch.nn.Module):
 
 
 def export_one(wrapper, seq_len, out_path, precision="fp16",
-               min_macos=15, verbose=True):
-    """Convert at one fixed (1, seq_len) int32 input and save the package."""
-    ids = torch.zeros(1, seq_len, dtype=torch.int32)
-    att = torch.ones(1, seq_len, dtype=torch.int32)
+               min_macos=15, batch_size=1, output_name="token_logits",
+               verbose=True):
+    """Convert at one fixed (batch_size, seq_len) int32 input and save."""
+    ids = torch.zeros(batch_size, seq_len, dtype=torch.int32)
+    att = torch.ones(batch_size, seq_len, dtype=torch.int32)
 
     kwargs = dict(
         convert_to="mlprogram",
@@ -107,7 +109,7 @@ def export_one(wrapper, seq_len, out_path, precision="fp16",
             ct.TensorType(shape=ids.shape, dtype=np.int32, name="input_ids"),
             ct.TensorType(shape=att.shape, dtype=np.int32, name="attention_mask"),
         ],
-        outputs=[ct.TensorType(name="token_logits")],
+        outputs=[ct.TensorType(name=output_name)],
         compute_precision=(ct.precision.FLOAT16 if precision == "fp16"
                            else ct.precision.FLOAT32),
         minimum_deployment_target=getattr(ct.target, f"macOS{min_macos}"),
@@ -136,41 +138,110 @@ def export_one(wrapper, seq_len, out_path, precision="fp16",
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--ckpt", default="jevlite.pt")
-    p.add_argument("--seq-lens", type=int, nargs="+", default=[1024],
+    p.add_argument("--encoder-only", default=None,
+                 help="export a base HF ModernBERT encoder directly (no ckpt, "
+                      "outputs last_hidden_state [B, S, D])")
+    p.add_argument("--seq-lens", type=int, nargs="+", default=[128, 256, 512, 1024],
                  help="one .mlpackage per length; 1024 matches --max-len")
     p.add_argument("--outdir", default="artifacts/coreml")
     p.add_argument("--precision", default="fp16", choices=["fp16", "fp32"],
                  help="fp16 is what makes the Neural Engine worth using; "
                       "fp32 is the parity fallback")
+    p.add_argument("--arch", default="ane", choices=["ane", "standard"],
+                 help="ane: 4D (B,C,1,S) Conv2d + block-local sliding window "
+                      "(ModernBERT only, falls back to standard otherwise)")
+    p.add_argument("--block-size", type=int, default=128,
+                 help="query block size for local sliding-window layers (ane arch)")
+    p.add_argument("--batch-size", type=int, default=1,
+                 help="fixed batch size for exported packages (default: 1)")
     p.add_argument("--min-macos", type=int, default=26,
                    help="DO NOT lower for fp16: macOS15-targeted fp16 kernels "
                         "corrupt this model (max logit err 5.5 vs 0.04 at 26). "
                         "See ANE_REPORT.md 'failed experiments'.")
     a = p.parse_args()
 
-    ck = require_ckpt(a.ckpt)
-    model = JevLite(ck["encoder"])
-    model.load_state_dict(ck["state_dict"])
-    model.eval()
-    wrapper = TokenLogitsWrapper(model).eval()
-
     os.makedirs(a.outdir, exist_ok=True)
+
+    if a.encoder_only:
+        from transformers import AutoModel
+        enc = AutoModel.from_pretrained(a.encoder_only).eval()
+        used_arch = "ane" if a.arch == "ane" else "standard"
+        prefix = a.encoder_only.rsplit("/", 1)[-1].lower()
+        manifest = {
+            "encoder": a.encoder_only,
+            "mode": "encoder_only",
+            "output_name": "last_hidden_state",
+            "hidden_size": enc.config.hidden_size,
+            "precision": a.precision,
+            "min_macos": a.min_macos,
+            "arch": used_arch,
+            "block_size": a.block_size if used_arch == "ane" else None,
+            "batch_size": a.batch_size,
+            "seq_lens": a.seq_lens,
+            "packages": {},
+        }
+        for L in a.seq_lens:
+            suffix = f"-b{a.batch_size}" if a.batch_size > 1 else ""
+            out = os.path.join(a.outdir, f"{prefix}-{L}{suffix}.mlpackage")
+            print(f"exporting encoder {a.encoder_only} seq_len={L} arch={used_arch}")
+            wrapper = ANEModernBertEncoder(enc, L, block_size=a.block_size).eval()
+            ml = export_one(wrapper, L, out, a.precision, a.min_macos,
+                            batch_size=a.batch_size,
+                            output_name="last_hidden_state")
+            ml.user_defined_metadata.update({
+                "encoder": a.encoder_only,
+                "seq_len": str(L),
+                "batch_size": str(a.batch_size),
+                "hidden_size": str(enc.config.hidden_size),
+                "arch": used_arch,
+                "output_name": "last_hidden_state",
+            })
+            ml.save(out)
+            size = sum(os.path.getsize(os.path.join(r, f))
+                       for r, _, fs in os.walk(out) for f in fs)
+            manifest["packages"][str(L)] = {"path": out, "bytes": size}
+            print(f"  {size/1e6:.0f} MB")
+        mf = os.path.join(a.outdir, "manifest.json")
+        with open(mf, "w") as f:
+            json.dump(manifest, f, indent=1)
+        print(f"\nwrote {mf}")
+        return
+
+    ck = require_ckpt(a.ckpt)
+    model = JevLite.from_checkpoint(ck, dropout=0.0).eval()
+    use_ane = a.arch == "ane" and is_modernbert_encoder(model)
+    if a.arch == "ane" and not use_ane:
+        print("  encoder is not ModernBERT - falling back to --arch standard")
+    used_arch = "ane" if use_ane else "standard"
+    std_wrapper = TokenLogitsWrapper(model).eval()
+
+    slots = ck.get("slots", "none")
     manifest = {"ckpt": a.ckpt, "encoder": ck["encoder"],
                 "max_len": ck["max_len"], "precision": a.precision,
-                "min_macos": a.min_macos,
+                "min_macos": a.min_macos, "arch": used_arch,
+                "block_size": a.block_size if use_ane else None,
+                "batch_size": a.batch_size,
+                "slots": slots,
                 "temperatures": ck.get("temperatures"),
                 "seq_lens": a.seq_lens, "packages": {}}
 
     for L in a.seq_lens:
-        out = os.path.join(a.outdir, f"jevlite-{L}.mlpackage")
-        print(f"exporting seq_len={L}")
-        ml = export_one(wrapper, L, out, a.precision, a.min_macos)
+        suffix = f"-b{a.batch_size}" if a.batch_size > 1 else ""
+        out = os.path.join(a.outdir, f"jevlite-{L}{suffix}.mlpackage")
+        print(f"exporting seq_len={L} batch_size={a.batch_size} arch={used_arch}")
+        wrapper = (ANEJevLite(model, L, block_size=a.block_size).eval()
+                   if use_ane else std_wrapper)
+        ml = export_one(wrapper, L, out, a.precision, a.min_macos,
+                        batch_size=a.batch_size)
 
         # Self-describing packages: the backend can run with no checkpoint.
         ml.user_defined_metadata.update({
             "encoder": ck["encoder"],
             "max_len": str(ck["max_len"]),
             "seq_len": str(L),
+            "batch_size": str(a.batch_size),
+            "arch": used_arch,
+            "slots": slots,
             "temperatures": json.dumps(ck.get("temperatures")),
             "score_head": "token_logits",
         })
@@ -184,7 +255,8 @@ def main():
         print(f"  {size/1e6:.0f} MB")
 
     mf = os.path.join(a.outdir, "manifest.json")
-    json.dump(manifest, open(mf, "w"), indent=1)
+    with open(mf, "w") as f:
+        json.dump(manifest, f, indent=1)
     print(f"\nwrote {mf}")
     print("verify: python verify_coreml.py --ckpt", a.ckpt)
 

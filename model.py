@@ -14,7 +14,7 @@ import sys
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoModel, AutoTokenizer
+from transformers import AutoConfig, AutoModel, AutoTokenizer
 from td_data import add_markers
 from typed_schema import TYPES
 
@@ -36,12 +36,17 @@ def grouped_softmax(logits, group, label_mask, n_groups):
 
 
 class JevLite(nn.Module):
-    def __init__(self, encoder_name=DEFAULT_ENCODER, tokenizer=None, dropout=0.1):
+    def __init__(self, encoder_name=DEFAULT_ENCODER, tokenizer=None, dropout=0.1,
+                 from_config=False):
         super().__init__()
         self.encoder_name = encoder_name
         self.tok = tokenizer or AutoTokenizer.from_pretrained(encoder_name)
         _, self.qid, self.lid = add_markers(self.tok)
-        self.encoder = AutoModel.from_pretrained(encoder_name)
+        if from_config:
+            cfg = AutoConfig.from_pretrained(encoder_name)
+            self.encoder = AutoModel.from_config(cfg)
+        else:
+            self.encoder = AutoModel.from_pretrained(encoder_name)
         self.encoder.resize_token_embeddings(len(self.tok))
         d = self.encoder.config.hidden_size
         self.drop = nn.Dropout(dropout)
@@ -50,6 +55,18 @@ class JevLite(nn.Module):
         # types miscalibrate in opposite directions, so a single global T cannot
         # fix both. These are frozen during training and fitted in 03_calibrate.py.
         self.log_temp = nn.Parameter(torch.zeros(len(TYPES)), requires_grad=False)
+
+    @classmethod
+    def from_checkpoint(cls, ckpt, dropout=0.0):
+        """Instantiate from config only (skipping redundant pretrained weight
+        load) and populate directly from a checkpoint dict or path."""
+        ck = require_ckpt(ckpt) if isinstance(ckpt, (str, os.PathLike)) else ckpt
+        try:
+            m = cls(ck["encoder"], dropout=dropout, from_config=True)
+        except Exception:
+            m = cls(ck["encoder"], dropout=dropout, from_config=False)
+        m.load_state_dict(ck["state_dict"])
+        return m
 
     def logits(self, input_ids, attention_mask, label_pos):
         h = self.encoder(input_ids=input_ids,

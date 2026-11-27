@@ -48,6 +48,9 @@ class _TorchEngine:
     def decide(self, state, questions, calibrated=True):
         return self._serve.decide(state, questions, calibrated)
 
+    def decide_batch(self, items, calibrated=True):
+        return self._serve.decide_batch(items, calibrated)
+
 
 class DecisionEngine:
     def __init__(self, backend="torch", ckpt="jevlite.pt", device=None,
@@ -68,6 +71,10 @@ class DecisionEngine:
     def decide(self, state, questions, calibrated=True):
         """-> {question: {"label", "confidence", "probabilities"}}"""
         return self._impl.decide(state, questions, calibrated)
+
+    def decide_batch(self, items, calibrated=True):
+        """-> list[{question: {"label", "confidence", "probabilities"}}]"""
+        return self._impl.decide_batch(items, calibrated)
 
     def close(self):
         """Shut the worker down cleanly; a no-op for other backends."""

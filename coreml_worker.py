@@ -99,7 +99,7 @@ def worker_main(argv) -> int:
                        "encode_len": eng.encode_len,
                        "temperatures": eng.temperatures,
                        "slots": eng.slots,
-                       "buckets": sorted(eng._models)}
+                       "buckets": list(getattr(eng, "_buckets", sorted(eng._models)))}
             elif req["op"] == "ping":
                 res = {"pong": True}
             elif req["op"] == "stats":
@@ -121,6 +121,24 @@ def worker_main(argv) -> int:
                     res = {"result": eng.decide(
                                req["state"], req["questions"],
                                req.get("calibrated", True)),
+                           "label_calls": calls - calls_before}
+                finally:
+                    eng.label_logits = orig
+            elif req["op"] == "decide_batch":
+                calls_before = calls
+                orig = eng.label_logits
+
+                def counting(enc):
+                    nonlocal calls
+                    calls += 1
+                    return orig(enc)
+
+                eng.label_logits = counting
+                try:
+                    items = [(it["state"], it["questions"])
+                             for it in req["items"]]
+                    res = {"results": eng.decide_batch(
+                               items, calibrated=req.get("calibrated", True)),
                            "label_calls": calls - calls_before}
                 finally:
                     eng.label_logits = orig
@@ -279,6 +297,22 @@ class WorkerCoreMLEngine:
         self._calls_this_worker += 1
         self.last_label_calls = res["label_calls"]
         return res["result"]
+
+    def decide_batch(self, items, calibrated=True):
+        """Send a batch of (state, questions) pairs in a single IPC round-trip."""
+        if not items:
+            return []
+        if self.recycle_every and self._calls_this_worker >= self.recycle_every:
+            self.recycles += 1
+            self._recycle()
+        payload = [{"state": s, "questions": q} for s, q in items]
+        res = self._call({"op": "decide_batch", "items": payload,
+                          "calibrated": calibrated})
+        n = len(items)
+        self.calls += n
+        self._calls_this_worker += n
+        self.last_label_calls = res["label_calls"]
+        return res["results"]
 
     def ping(self):
         return self._call({"op": "ping"})["pong"]
