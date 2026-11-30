@@ -1,3 +1,5 @@
+![Banner](./.github/banner.svg)
+
 # Open Jev Core ML / ANE
 
 Open Jev / JevLiteのApple Silicon向けCore ML実装と実験記録です。encoderとtoken score headをCore MLへ変換し、動的な質問・ラベル処理はCPU側で行います。
@@ -69,3 +71,7 @@ python -m pytest tests/test_serialization.py tests/test_posprior_probe.py tests/
 ```
 
 これらはCore ML実機推論やモデル精度の検証とは別です。
+
+---
+
+**Sponsor:** If this project is useful to you, consider [sponsoring @eightman999](https://github.com/sponsors/eightman999).
